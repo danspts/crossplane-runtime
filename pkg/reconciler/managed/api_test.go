@@ -22,6 +22,7 @@ import (
 
 	xpv2 "github.com/crossplane/crossplane/apis/v2/core/v2"
 	"github.com/google/go-cmp/cmp"
+	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -537,6 +538,7 @@ func TestPrepareJSONMerge(t *testing.T) {
 
 func TestRetryingCriticalAnnotationUpdater(t *testing.T) {
 	errBoom := errors.New("boom")
+	errConflict := kerrors.NewConflict(schema.GroupResource{Group: "foo.com", Resource: "bars"}, "abc", errBoom)
 
 	type args struct {
 		ctx context.Context
@@ -548,40 +550,15 @@ func TestRetryingCriticalAnnotationUpdater(t *testing.T) {
 		o   client.Object
 	}
 
-	setLabels := func(obj client.Object) error {
-		obj.SetLabels(map[string]string{"getcalled": "true"})
-		return nil
-	}
-	objectReturnedByGet := &fake.LegacyManaged{}
-	setLabels(objectReturnedByGet)
-
 	cases := map[string]struct {
 		reason string
 		c      *test.MockClient
 		args   args
 		want   want
 	}{
-		"UpdateConflictGetError": {
-			reason: "We should return any error we encounter getting the supplied object",
-			c: &test.MockClient{
-				MockGet: test.NewMockGetFn(errBoom, setLabels),
-				MockUpdate: test.NewMockUpdateFn(kerrors.NewConflict(schema.GroupResource{
-					Group:    "foo.com",
-					Resource: "bars",
-				}, "abc", errBoom)),
-			},
-			args: args{
-				o: &fake.LegacyManaged{},
-			},
-			want: want{
-				err: errors.Wrap(errBoom, errUpdateCriticalAnnotations),
-				o:   objectReturnedByGet,
-			},
-		},
 		"UpdateError": {
 			reason: "We should return any error we encounter updating the supplied object",
 			c: &test.MockClient{
-				MockGet:    test.NewMockGetFn(nil, setLabels),
 				MockUpdate: test.NewMockUpdateFn(errBoom),
 			},
 			args: args{
@@ -592,38 +569,71 @@ func TestRetryingCriticalAnnotationUpdater(t *testing.T) {
 				o:   &fake.LegacyManaged{},
 			},
 		},
-		"SuccessfulGetAfterAConflict": {
-			reason: "A successful get after a conflict should not hide the conflict error and prevent retries",
+		"UpdateConflictPatchError": {
+			reason: "We should return any error we encounter patching the supplied object after a conflict",
 			c: &test.MockClient{
-				MockGet: test.NewMockGetFn(nil, setLabels),
-				MockUpdate: test.NewMockUpdateFn(kerrors.NewConflict(schema.GroupResource{
-					Group:    "foo.com",
-					Resource: "bars",
-				}, "abc", errBoom)),
+				MockUpdate: test.NewMockUpdateFn(errConflict),
+				MockPatch:  test.NewMockPatchFn(errBoom),
 			},
 			args: args{
 				o: &fake.LegacyManaged{},
 			},
 			want: want{
-				err: errors.Wrap(kerrors.NewConflict(schema.GroupResource{
-					Group:    "foo.com",
-					Resource: "bars",
-				}, "abc", errBoom), errUpdateCriticalAnnotations),
-				o: objectReturnedByGet,
+				err: errors.Wrap(errBoom, errUpdateCriticalAnnotations),
+				o:   &fake.LegacyManaged{},
+			},
+		},
+		"UpdateConflictStaleCache": {
+			reason: "We should persist only our annotations after a conflict, even if we can only read a stale version of the supplied object",
+			c: &test.MockClient{
+				MockGet: test.NewMockGetFn(nil, func(obj client.Object) error {
+					obj.SetResourceVersion("1")
+					return nil
+				}),
+				MockUpdate: test.NewMockUpdateFn(errConflict),
+				MockPatch: func(_ context.Context, obj client.Object, patch client.Patch, _ ...client.PatchOption) error {
+					got, err := patch.Data(obj)
+					if err != nil {
+						return err
+					}
+
+					// This must not include a resource version. The API server
+					// would reject the patch if it wasn't the latest.
+					want := `{"metadata":{"annotations":{"cool":"very"}}}`
+					if diff := cmp.Diff(want, string(got)); diff != "" {
+						t.Errorf("\nPatch(...): -want, +got:\n%s", diff)
+					}
+
+					obj.SetResourceVersion("3")
+
+					return nil
+				},
+			},
+			args: args{
+				o: &corev1.ConfigMap{
+					ResourceVersion: "1",
+					Annotations:     map[string]string{"cool": "very"},
+					Data:            map[string]string{"key": "value"},
+				},
+			},
+			want: want{
+				o: &corev1.ConfigMap{
+					ResourceVersion: "3",
+					Annotations:     map[string]string{"cool": "very"},
+					Data:            map[string]string{"key": "value"},
+				},
 			},
 		},
 		"Success": {
 			reason: "We should return without error if we successfully update our annotations",
 			c: &test.MockClient{
-				MockGet:    test.NewMockGetFn(nil, setLabels),
-				MockUpdate: test.NewMockUpdateFn(errBoom),
+				MockUpdate: test.NewMockUpdateFn(nil),
 			},
 			args: args{
 				o: &fake.LegacyManaged{},
 			},
 			want: want{
-				err: errors.Wrap(errBoom, errUpdateCriticalAnnotations),
-				o:   &fake.LegacyManaged{},
+				o: &fake.LegacyManaged{},
 			},
 		},
 	}

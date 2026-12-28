@@ -281,17 +281,19 @@ func NewRetryingCriticalAnnotationUpdater(c client.Client) *RetryingCriticalAnno
 // might get reset to their current state according to the API server, e.g. in
 // case of a conflict error.
 func (u *RetryingCriticalAnnotationUpdater) UpdateCriticalAnnotations(ctx context.Context, o client.Object) error {
-	a := o.GetAnnotations()
 	err := retry.OnError(retry.DefaultRetry, func(err error) bool {
 		return !errors.Is(err, context.Canceled)
 	}, func() error {
 		err := u.client.Update(ctx, o)
 		if kerrors.IsConflict(err) {
-			if getErr := u.client.Get(ctx, client.ObjectKeyFromObject(o), o); getErr != nil {
-				return getErr
-			}
+			// Our client typically reads from a cache, which can stay stale for
+			// longer than we retry. We can't rely on it to return the version we
+			// need to update, so we patch the annotations instead. A merge patch
+			// that doesn't include a resource version can't conflict.
+			base := o.DeepCopyObject().(client.Object) //nolint:forcetypeassert // A copy of a client.Object is always a client.Object.
+			base.SetAnnotations(nil)
 
-			meta.AddAnnotations(o, a)
+			return u.client.Patch(ctx, o, client.MergeFrom(base))
 		}
 
 		return err
